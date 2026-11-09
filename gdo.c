@@ -33,6 +33,8 @@ static void door_position_sync_timer_cb(void* arg);
 static void scheduled_cmd_timer_cb(void* arg);
 static void scheduled_event_timer_cb(void* arg);
 static void obst_timer_cb(void* arg);
+static void obst_verify_timer_cb(void* arg);
+static void close_stop_verify_timer_cb(void* arg);
 static void get_paired_devices(gdo_paired_device_type_t type);
 static void update_light_state(gdo_light_state_t light_state);
 static void update_lock_state(gdo_lock_state_t lock_state);
@@ -47,7 +49,7 @@ static void update_ttc(uint16_t ttc_seconds);
 static void update_paired_devices(gdo_paired_device_type_t type, uint8_t count);
 static void update_battery_state(gdo_battery_state_t battery_state);
 static void update_door_state(const gdo_door_state_t door_state);
-static void decode_packet(uint8_t *packet);
+static bool decode_packet(uint8_t *packet);
 static esp_err_t get_status();
 static esp_err_t get_openings();
 static esp_err_t send_door_action(gdo_door_action_t action);
@@ -103,6 +105,8 @@ static QueueHandle_t gdo_event_queue;
 static esp_timer_handle_t motion_detect_timer;
 static esp_timer_handle_t door_position_sync_timer;
 static esp_timer_handle_t obst_timer;
+static esp_timer_handle_t obst_verify_timer;
+static esp_timer_handle_t close_stop_verify_timer;
 static void *g_user_cb_arg;
 static uint32_t g_tx_delay_ms = 50;
 static portMUX_TYPE gdo_spinlock = portMUX_INITIALIZER_UNLOCKED;
@@ -121,6 +125,12 @@ static const uint32_t MOVE_TO_TARGET_NEAR_THRESHOLD = 200;
 // dance is taken — that dance schedules toggles at +500ms and +1000ms before
 // motion starts, so STOP needs to be pushed out to align the motor pulse.
 static const uint32_t MOVE_TO_TARGET_TOGGLE_DANCE_MS = 1000;
+// Some jackshaft openers ignore STOP while closing; verify it this long after sending.
+static const uint32_t MOVE_TO_TARGET_CLOSE_STOP_VERIFY_MS = 1500;
+// Measured STOP command-to-stop latency.
+static const uint32_t MOVE_TO_TARGET_STOP_LATENCY_MS = 1050;
+static bool g_close_stop_verifying;
+static bool g_close_reversing;
 
 // Security+ 2.0 obstruction timing, measured on a live opener (see issue #28):
 //   - each frame is retransmitted ~74ms apart (same rolling code);
@@ -142,6 +152,23 @@ static const uint32_t OBST_STATUS_CLEAR_GUARD_MS = 5000;
 // an unused flag can never swallow a later genuine trip. The window sits below the minimum
 // observed real-edge spacing (~1055ms) so a genuine re-break still registers.
 static const uint32_t OBST_TRAILING_EDGE_WINDOW_MS = 1000;
+// Minimum spacing between GET_STATUS requests sent to recover from a misaligned Sec+ v2
+// RX stream. Each request spends a rolling code, so a burst of line noise must not turn
+// into a burst of transmissions.
+static const uint32_t RX_RESYNC_STATUS_INTERVAL_MS = 3000;
+// While "obstructed", poll STATUS this long after the last trip and keep polling until it
+// reads clear. Every other repair path waits for a frame the opener sends unprompted, and
+// the opener transmits nothing while idle -- so a desync (a dropped or coalesced OBST_1
+// edge, a missing 0x09) would otherwise stick at "obstructed" until the next door move or
+// a reboot. Longer than both the ~4.4s STATUS lag and OBST_STATUS_CLEAR_GUARD_MS, so the
+// reply carries the current beam state and its "clear" is accepted.
+static const uint32_t OBST_VERIFY_INTERVAL_MS = 6000;
+// A Sec+ v2 opener is silent while idle, so probe it with GET_STATUS after this long
+// without a frame, and resync if nothing arrives within the reply timeout.
+static const uint32_t HEARTBEAT_INTERVAL_MS = 5 * 60 * 1000;
+static const uint32_t HEARTBEAT_REPLY_TIMEOUT_MS = 2000;
+
+static const uint32_t V1_SMART_PANEL_SYNC_TIMEOUT_MS = 5000;
 
 
 /******************************* PUBLIC API FUNCTIONS **********************************/
@@ -221,6 +248,26 @@ esp_err_t gdo_init(const gdo_config_t *config) {
         if (err != ESP_OK) {
             return err;
         }
+    }
+
+    if (g_config.obst_from_status) {
+        timer_args.callback = obst_verify_timer_cb;
+        timer_args.arg = NULL;
+        timer_args.dispatch_method = ESP_TIMER_TASK;
+        timer_args.name = "obst_verify_timer";
+        err = esp_timer_create(&timer_args, &obst_verify_timer);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+
+    timer_args.callback = close_stop_verify_timer_cb;
+    timer_args.arg = NULL;
+    timer_args.dispatch_method = ESP_TIMER_TASK;
+    timer_args.name = "close_stop_verify_timer";
+    err = esp_timer_create(&timer_args, &close_stop_verify_timer);
+    if (err != ESP_OK) {
+        return err;
     }
 
     // Begin in secplus protocol v1 as its the easiest to detect.
@@ -304,6 +351,20 @@ esp_err_t gdo_deinit(void) {
         obst_timer = NULL;
     }
 
+    if (obst_verify_timer) {
+        esp_timer_stop(obst_verify_timer);
+        esp_timer_delete(obst_verify_timer);
+        obst_verify_timer = NULL;
+    }
+
+    if (close_stop_verify_timer) {
+        esp_timer_stop(close_stop_verify_timer);
+        esp_timer_delete(close_stop_verify_timer);
+        close_stop_verify_timer = NULL;
+    }
+    g_close_stop_verifying = false;
+    g_close_reversing = false;
+
     g_protocol_forced = false;
     g_status.synced = false;
     g_status.protocol = 0;
@@ -327,17 +388,38 @@ esp_err_t gdo_deinit(void) {
     g_status.door_position = -1;
     g_status.door_target = -1;
 
-    err = gpio_reset_pin(g_config.uart_tx_pin);
+    // Park TX at the UART idle level rather than gpio_reset_pin(), whose pull-up is the
+    // "button pressed" level on an inverted line and can move the door across a restart.
+    // gpio_set_direction(OUTPUT) also detaches the UART TX signal from the pin. The matching
+    // pull keeps it idle while uart_driver_delete() has the output disabled (IDF 5.4+
+    // releases the pin there), after which TX is driven again.
+    uint32_t tx_idle = g_config.invert_uart ? 0 : 1;
+    err = gpio_set_pull_mode(g_config.uart_tx_pin, tx_idle ? GPIO_PULLUP_ONLY : GPIO_PULLDOWN_ONLY);
     if (err != ESP_OK) {
         goto done;
     }
 
-    err = gpio_reset_pin(g_config.uart_rx_pin);
+    err = gpio_set_level(g_config.uart_tx_pin, tx_idle);
+    if (err != ESP_OK) {
+        goto done;
+    }
+
+    err = gpio_set_direction(g_config.uart_tx_pin, GPIO_MODE_OUTPUT);
     if (err != ESP_OK) {
         goto done;
     }
 
     err = uart_driver_delete(g_config.uart_num);
+    if (err != ESP_OK) {
+        goto done;
+    }
+
+    err = gpio_set_direction(g_config.uart_tx_pin, GPIO_MODE_OUTPUT);
+    if (err != ESP_OK) {
+        goto done;
+    }
+
+    err = gpio_reset_pin(g_config.uart_rx_pin);
 
 done:
     return err;
@@ -577,6 +659,12 @@ esp_err_t gdo_door_move_to_target(uint32_t target) {
     err = schedule_command(&args, stop_delay_ms * 1000);
     if (err != ESP_OK) {
         return err;
+    }
+
+    if (!opening && g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
+        esp_timer_stop(close_stop_verify_timer);
+        esp_timer_start_once(close_stop_verify_timer,
+                             (uint64_t)(stop_delay_ms + MOVE_TO_TARGET_CLOSE_STOP_VERIFY_MS) * 1000);
     }
 
     // Route through gdo_door_open()/gdo_door_close() so toggle-only / Sec+ v1
@@ -904,8 +992,18 @@ static void gdo_sync_task(void* arg) {
         uart_flush(g_config.uart_num);
         xQueueReset(gdo_event_queue);
 
-        // Delay forever if there is a smart panel connected to allow it to come online and sync before we do anything.
-        ulTaskNotifyTake(pdTRUE, g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL ? portMAX_DELAY : pdMS_TO_TICKS(2500));
+        if (g_protocol_forced && g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL) {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(V1_SMART_PANEL_SYNC_TIMEOUT_MS));
+            if (g_status.door == GDO_DOOR_STATE_UNKNOWN) {
+                ESP_LOGE(TAG, "Smart wall panel not detected within %" PRIu32 " ms", V1_SMART_PANEL_SYNC_TIMEOUT_MS);
+                synced = false;
+            } else {
+                ESP_LOGI(TAG, "Smart wall panel found");
+            }
+            goto done;
+        }
+
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2500));
 
         if (g_status.door == GDO_DOOR_STATE_UNKNOWN) {
             ESP_LOGW(TAG, "V1 panel not found, trying emulation");
@@ -1090,10 +1188,25 @@ static void motion_detect_timer_cb(void* arg) {
 }
 
 /**
- * @brief This timer is started when the door starts moving and will queue an event of
- * `GDO_EVENT_DOOR_POSITION_UPDATE` every 500ms until the door stops.
+ * @brief Started when obstruction (from status) goes to obstructed. While still obstructed,
+ * requests a STATUS every OBST_VERIFY_INTERVAL_MS so a desynced "obstructed" is repaired
+ * even when the opener is idle and sending nothing. decode_packet applies the reply.
 */
-static void door_position_sync_timer_cb(void* arg) {
+static void obst_verify_timer_cb(void* arg) {
+    if (g_status.obstruction != GDO_OBSTRUCTION_STATE_OBSTRUCTED ||
+        g_status.protocol != GDO_PROTOCOL_SEC_PLUS_V2) {
+        return;
+    }
+
+    ESP_LOGD(TAG, "Obstruction still set, requesting status to verify");
+    get_status();
+    esp_timer_start_once(obst_verify_timer, OBST_VERIFY_INTERVAL_MS * 1000);
+}
+
+/**
+ * @brief Advances the door position estimate by the travel since g_door_start_moving_ms.
+*/
+static void integrate_door_position(void) {
     int32_t duration = (esp_timer_get_time() / 1000) - g_door_start_moving_ms;
     float direction_ms = g_status.door == GDO_DOOR_STATE_OPENING ? -g_status.open_ms : g_status.close_ms;
     float delta = (duration / direction_ms) * 10000.0f;
@@ -1106,19 +1219,53 @@ static void door_position_sync_timer_cb(void* arg) {
     }
 
     g_door_start_moving_ms += duration;
+}
 
-    // For a partial-target move, clamp the estimate at the target and stop the timer.
-    // The motor keeps running until the scheduled STOP fires; letting the estimate
-    // sail past the target is what makes a small physical overshoot look like 10%.
-    bool partial_target_reached =
+/**
+ * @brief For a partial-target move, clamps the estimate at the target once it is reached.
+ * The motor keeps running until the scheduled STOP fires; letting the estimate sail past the
+ * target is what makes a small physical overshoot look like 10%.
+ * @return true if the target has been reached.
+*/
+static bool clamp_to_partial_target(void) {
+    bool reached =
         (g_status.door == GDO_DOOR_STATE_OPENING &&
          g_status.door_target > 0 && g_status.door_position <= g_status.door_target) ||
         (g_status.door == GDO_DOOR_STATE_CLOSING &&
          g_status.door_target < 10000 && g_status.door_position >= g_status.door_target);
 
-    if (partial_target_reached) {
+    if (reached) {
+        // Wind the time base back by the overshoot, so a reversal of a close the opener
+        // would not stop (see update_door_state) still knows how far past the target it went.
+        int32_t overshoot = g_status.door_position - g_status.door_target;
+        g_door_start_moving_ms -= (int32_t)((overshoot < 0 ? -overshoot : overshoot) / 10000.0f *
+                                            (g_status.door == GDO_DOOR_STATE_OPENING ? g_status.open_ms : g_status.close_ms));
         g_status.door_position = g_status.door_target;
     }
+
+    return reached;
+}
+
+/**
+ * @brief Started after a partial close's STOP. If the door still reads as closing, ask the
+ * opener; decode_packet() reverses the door if the reply confirms it.
+*/
+static void close_stop_verify_timer_cb(void* arg) {
+    if (g_status.door != GDO_DOOR_STATE_CLOSING || g_status.door_target >= 10000) {
+        return;
+    }
+
+    g_close_stop_verifying = true;
+    get_status();
+}
+
+/**
+ * @brief This timer is started when the door starts moving and will queue an event of
+ * `GDO_EVENT_DOOR_POSITION_UPDATE` every 500ms until the door stops.
+*/
+static void door_position_sync_timer_cb(void* arg) {
+    integrate_door_position();
+    bool partial_target_reached = clamp_to_partial_target();
 
     if (g_status.door_position == 0 || g_status.door_position == 10000 || partial_target_reached) {
         esp_timer_stop(door_position_sync_timer);
@@ -1428,8 +1575,9 @@ static void decode_v1_packet(uint8_t *packet) {
 /**
  * @brief Decodes a packet received from the GDO and updates the status.
  * @param packet The packet received from the GDO.
+ * @return true if the packet was a valid frame sent by another device on the bus.
 */
-static void decode_packet(uint8_t *packet) {
+static bool decode_packet(uint8_t *packet) {
     uint32_t rolling = 0;
     uint64_t fixed = 0;
     uint32_t data = 0;
@@ -1456,14 +1604,14 @@ static void decode_packet(uint8_t *packet) {
 
     if (decode_wireline(packet, &rolling, &fixed, &data) != 0) {
         ESP_LOGD(TAG, "Failed to decode wireline frame; dropping");
-        return;
+        return false;
     }
 
     data &= ~0xf000;
 
     if ((fixed & 0xFFFFFFFF) == g_status.client_id) { // my commands
         ESP_LOGE(TAG, "received mine: rolling=%07" PRIx32 " fixed=%010" PRIx64 " data=%08" PRIx32, rolling, fixed, data);
-        return;
+        return false;
     } else {
         ESP_LOGI(TAG, "received rolling=%07" PRIx32 " fixed=%010" PRIx64 " data=%08" PRIx32, rolling, fixed, data);
     }
@@ -1476,6 +1624,13 @@ static void decode_packet(uint8_t *packet) {
     ESP_LOGI(TAG, "cmd=%03x (%s) byte2=%02x byte1=%02x nibble=%01x", cmd, cmd_to_string(cmd), byte2, byte1, nibble);
 
     if (cmd == GDO_CMD_STATUS) {
+        if (g_close_stop_verifying && nibble == GDO_DOOR_STATE_CLOSING && g_status.door_target < 10000) {
+            ESP_LOGW(TAG, "Opener ignored STOP while closing; reversing to stop at %.2f%% on the way up",
+                     g_status.door_target / 100.0f);
+            g_close_reversing = true;
+            send_door_action(g_status.toggle_only ? GDO_DOOR_ACTION_TOGGLE : GDO_DOOR_ACTION_OPEN);
+        }
+        g_close_stop_verifying = false;
         update_door_state((gdo_door_state_t)nibble);
         update_light_state((gdo_light_state_t)((byte2 >> 1) & 1));
         update_lock_state((gdo_lock_state_t)(byte2 & 1));
@@ -1502,8 +1657,6 @@ static void decode_packet(uint8_t *packet) {
         }
     } else if (cmd == GDO_CMD_LIGHT) {
         handle_light_action((gdo_light_action_t)nibble);
-    } else if (cmd == GDO_CMD_MOTOR_ON) {
-        update_motor_state(GDO_MOTOR_STATE_ON);
     } else if (cmd == GDO_CMD_DOOR_ACTION) {
         update_button_state((gdo_button_state_t)((byte1 & 1) == 1) ?
                              GDO_BUTTON_STATE_PRESSED : GDO_BUTTON_STATE_RELEASED);
@@ -1518,11 +1671,6 @@ static void decode_packet(uint8_t *packet) {
     } else if (cmd == GDO_CMD_BATTERY_STATUS) {
         update_battery_state(byte1);
     } else if (cmd == GDO_CMD_OBST_1) {
-        if (g_status.door == GDO_DOOR_STATE_OPEN || g_status.door == GDO_DOOR_STATE_CLOSING) {
-            g_status.door = GDO_DOOR_STATE_OPEN; // if the obstruction sensor tripped the door will go back to open state.
-            queue_event((gdo_event_t){GDO_EVENT_DOOR_POSITION_UPDATE});
-        }
-
         /*
          * OBST_1 fires on both the trip and the clear edge with identical payload, and is
          * the only signal for brief/intermittent obstructions -- the STATUS bit and
@@ -1576,6 +1724,8 @@ static void decode_packet(uint8_t *packet) {
     } else {
         ESP_LOGD(TAG, "Unhandled command: %03x (%s)", cmd, cmd_to_string(cmd));
     }
+
+    return true;
 }
 
 /**
@@ -1590,9 +1740,69 @@ static void gdo_main_task(void* arg) {
     gdo_cb_event_t cb_event = GDO_CB_EVENT_MAX;
     esp_err_t err = ESP_OK;
     uint32_t last_tx_time = 0;
+    // Set when the Sec+ v2 RX stream was flushed to realign it after a framing error.
+    bool fetch_status = false;
+    uint32_t last_status_ms = 0;
+    uint32_t last_rx_ms = esp_timer_get_time() / 1000;
+    bool heartbeat_pending = false;
+    uint32_t heartbeat_ms = 0;
 
     for (;;) {
-        if (xQueueReceive(gdo_event_queue, (void*)&event, (TickType_t)portMAX_DELAY)) {
+        // The flush may have dropped a frame; the opener normally retransmits it, but ask
+        // for status in case it didn't. Rate-limited since each request spends a rolling
+        // code, and skipped before sync since the sync task is already querying the opener.
+        if (fetch_status) {
+            fetch_status = false;
+            uint32_t now = esp_timer_get_time() / 1000;
+            if (g_status.synced && now - last_status_ms >= RX_RESYNC_STATUS_INTERVAL_MS) {
+                ESP_LOGW(TAG, "RX stream misaligned, flushed and requesting status");
+                err = get_status();
+                if (err == ESP_OK) {
+                    last_status_ms = now;
+                } else {
+                    ESP_LOGE(TAG, "Failed to request status after RX resync: %s", esp_err_to_name(err));
+                }
+            }
+        }
+
+        TickType_t wait = portMAX_DELAY;
+        if (g_status.synced && g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
+            uint32_t now = esp_timer_get_time() / 1000;
+            if (!heartbeat_pending && now - last_rx_ms >= HEARTBEAT_INTERVAL_MS) {
+                ESP_LOGI(TAG, "Opener idle for %" PRIu32 "s, requesting status", (now - last_rx_ms) / 1000);
+                heartbeat_pending = true;
+                heartbeat_ms = now;
+                err = get_status();
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "Failed to request heartbeat status: %s", esp_err_to_name(err));
+                }
+            }
+
+            if (heartbeat_pending && now - heartbeat_ms >= HEARTBEAT_REPLY_TIMEOUT_MS) {
+                ESP_LOGE(TAG, "No reply from the opener, resyncing");
+                heartbeat_pending = false;
+                // Breaks from a floating line are never followed by data, so this would
+                // otherwise stay non-zero and hold every sync command in the collision check.
+                rx_pending = 0;
+                g_status.synced = false;
+                g_status.door = GDO_DOOR_STATE_UNKNOWN;
+                g_status.openings = 0;
+                memset(&g_status.paired_devices, GDO_PAIRED_DEVICE_COUNT_UNKNOWN, sizeof(g_status.paired_devices));
+                err = gdo_sync();
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "Failed to start resync: %s", esp_err_to_name(err));
+                }
+            } else {
+                uint32_t due = heartbeat_pending ? heartbeat_ms + HEARTBEAT_REPLY_TIMEOUT_MS
+                                                 : last_rx_ms + HEARTBEAT_INTERVAL_MS;
+                // Absolute deadlines, since a disconnected line reads as busy and the probe's
+                // 150ms collision retries keep the queue from ever going quiet. +1 so a
+                // sub-tick remainder doesn't spin on a zero timeout.
+                wait = pdMS_TO_TICKS(due - now) + 1;
+            }
+        }
+
+        if (xQueueReceive(gdo_event_queue, (void*)&event, wait)) {
             cb_event = GDO_CB_EVENT_MAX;
 
             switch ((int)event.gdo_event) {
@@ -1654,18 +1864,36 @@ static void gdo_main_task(void* arg) {
                     }
 
                     while(rx_pending) {
-                        if (uart_read_bytes(g_config.uart_num, rx_buffer, GDO_PACKET_SIZE, 0) == GDO_PACKET_SIZE) {
+                        int bytes_read = uart_read_bytes(g_config.uart_num, rx_buffer, GDO_PACKET_SIZE, 0);
+                        if (bytes_read == GDO_PACKET_SIZE) {
                             // check for the GDO packet start (0x55 0x01 0x00)
                             if (memcmp(rx_buffer, "\x55\x01\x00", 3) != 0) {
                                 ESP_LOGE(TAG, "RX data signature error: 0x%02x%02x%02x", rx_buffer[0], rx_buffer[1], rx_buffer[2]);
-                                rx_pending--;
-                                continue;
+                                // Every later read would straddle two frames; flush to land the
+                                // next one on a frame boundary.
+                                uart_flush_input(g_config.uart_num);
+                                rx_pending = 0;
+                                fetch_status = true;
+                                break;
                             }
 
                             print_buffer(g_status.protocol, rx_buffer, false);
-                            decode_packet(rx_buffer);
+                            if (decode_packet(rx_buffer)) {
+                                last_rx_ms = esp_timer_get_time() / 1000;
+                                heartbeat_pending = false;
+                            }
+                        } else if (bytes_read > 0) {
+                            // Consumed part of a frame, so the next read would start mid-frame.
+                            ESP_LOGE(TAG, "RX short read, %d bytes, %u pending messages.", bytes_read, rx_pending);
+                            uart_flush_input(g_config.uart_num);
+                            rx_pending = 0;
+                            fetch_status = true;
+                            break;
                         } else {
-                            ESP_LOGE(TAG, "RX buffer read error, %u pending messages.", rx_pending);
+                            // Nothing buffered, so the stream is still aligned. rx_pending over-counts
+                            // when line noise produces extra breaks, or when transmit_packet() flushed
+                            // bytes whose UART events are still queued.
+                            ESP_LOGD(TAG, "RX buffer empty, %u pending messages.", rx_pending);
                         }
                         --rx_pending;
                     }
@@ -1679,34 +1907,32 @@ static void gdo_main_task(void* arg) {
                     }
 
                     rx_buf_index += bytes_read;
+                    uint8_t i = 0;
+                    while (i < rx_buf_index) {
+                        uint8_t pkt[2] = {rx_buffer[i], 0};
+                        if (pkt[0] <= V1_CMD_MIN || pkt[0] >= V1_CMD_MAX) {
+                            i++;
+                            continue;
+                        }
 
-                    if (rx_buf_index >= GDO_PACKET_SIZE) {
-                        uint8_t i = 0;
-                        bool odd = rx_buf_index % 2 != 0;
-                        if (odd) {
-                            if (rx_buffer[0] <= V1_CMD_MIN || rx_buffer[0] >= V1_CMD_MAX) {
-                                i = 1; // Skip first byte if it's not a valid command
-                            } else {
-                                // Decrement the buffer index so we don't over read the buffer in the loop
-                                --rx_buf_index;
+                        if (pkt[0] > V1_CMD_TOGGLE_MAX) { // Process command with response (two byte)
+                            if (i + 1 < rx_buf_index) {
+                                pkt[1] = rx_buffer[++i];
+                            } else { // Incomplete packet, stop here and wait for more data
+                                break;
                             }
                         }
 
-                        uint8_t pkt[2];
-                        for (; i < rx_buf_index; i += 2) {
-                            pkt[0] = rx_buffer[i];
-                            pkt[1] = rx_buffer[i + 1];
-                            print_buffer(g_status.protocol, pkt, false);
-                            decode_v1_packet(pkt);
-                        }
+                        i++;
+                        print_buffer(g_status.protocol, pkt, false);
+                        decode_v1_packet(pkt);
+                    }
 
-                        // if we decremented the buffer index then we need to move the last byte to the start
-                        if (odd && rx_buf_index % 2 == 0) {
-                            rx_buffer[0] = rx_buffer[rx_buf_index];
-                            rx_buf_index = 1;
-                        } else {
-                            rx_buf_index = 0;
-                        }
+                    if (i < rx_buf_index) { // There are still unprocessed bytes in the buffer
+                        memmove(rx_buffer, &rx_buffer[i], rx_buf_index - i);
+                        rx_buf_index -= i;
+                    } else {
+                        rx_buf_index = 0;
                     }
                 }
 
@@ -1860,7 +2086,16 @@ static void update_door_state(const gdo_door_state_t door_state) {
         return;
     }
 
+    bool was_door_unknown = g_status.door == GDO_DOOR_STATE_UNKNOWN;
+
     ESP_LOGD(TAG, "Door state: %s", gdo_door_state_to_string(door_state));
+
+    bool close_reversed = g_close_reversing && door_state == GDO_DOOR_STATE_OPENING;
+    g_close_reversing = false;
+    if (door_state != GDO_DOOR_STATE_CLOSING) {
+        esp_timer_stop(close_stop_verify_timer);
+        g_close_stop_verifying = false;
+    }
 
     if (!g_status.open_ms) {
         if (door_state == GDO_DOOR_STATE_OPENING && g_status.door == GDO_DOOR_STATE_CLOSED) {
@@ -1891,8 +2126,13 @@ static void update_door_state(const gdo_door_state_t door_state) {
     }
 
     if (door_state == GDO_DOOR_STATE_OPENING || door_state == GDO_DOOR_STATE_CLOSING) {
+        update_motor_state(GDO_MOTOR_STATE_ON);
         if (g_status.door_position >= 0 && g_status.close_ms > 0 && g_status.open_ms > 0) {
+            if (g_door_start_moving_ms) { // reversed without stopping first
+                integrate_door_position();
+            }
             g_door_start_moving_ms = (uint32_t)(esp_timer_get_time() / 1000);
+            esp_timer_stop(door_position_sync_timer);
             if (esp_timer_start_periodic(door_position_sync_timer, 500 * 1000) != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to start door position sync timer");
             }
@@ -1904,6 +2144,20 @@ static void update_door_state(const gdo_door_state_t door_state) {
             g_status.door_target = 10000;
         }
 
+        if (close_reversed && g_status.door_target > 0 && g_status.door_target < g_status.door_position) {
+            uint32_t up_ms = (uint32_t)((g_status.door_position - g_status.door_target) / 10000.0f * g_status.open_ms);
+            uint32_t stop_delay_ms = up_ms > MOVE_TO_TARGET_STOP_LATENCY_MS ? up_ms - MOVE_TO_TARGET_STOP_LATENCY_MS : 1;
+            ESP_LOGI(TAG, "Reversed at %.2f%%: STOP scheduled at +%" PRIu32 "ms",
+                     g_status.door_position / 100.0f, stop_delay_ms);
+            gdo_sched_cmd_args_t args = {
+                .cmd = (uint32_t)GDO_DOOR_ACTION_STOP,
+                .door_cmd = true,
+            };
+            if (schedule_command(&args, stop_delay_ms * 1000) != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to schedule STOP after reversing");
+            }
+        }
+
         g_status.last_move_direction = door_state;
     } else {
         esp_timer_stop(door_position_sync_timer);
@@ -1911,13 +2165,22 @@ static void update_door_state(const gdo_door_state_t door_state) {
         if (door_state == GDO_DOOR_STATE_STOPPED) {
             if (g_status.door_position < 0) {
                 ESP_LOGW(TAG, "Unknown door position");
+            } else if (g_door_start_moving_ms) { // count the travel since the last 500ms tick
+                integrate_door_position();
+                clamp_to_partial_target();
             }
         } else if (door_state == GDO_DOOR_STATE_OPEN) {
             g_status.door_position = 0;
         } else if (door_state == GDO_DOOR_STATE_CLOSED) {
             g_status.door_position = 10000;
             if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
-                get_openings();
+                gdo_sched_cmd_args_t args = {
+                    .cmd = (uint32_t)GDO_CMD_GET_OPENINGS,
+                };
+                esp_err_t err = schedule_command(&args, 250 * 1000);
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "Failed to schedule openings refresh: %s", esp_err_to_name(err));
+                }
             }
         } else {
             ESP_LOGE(TAG, "Unknown door state: %d", door_state);
@@ -1926,17 +2189,26 @@ static void update_door_state(const gdo_door_state_t door_state) {
         }
 
         g_door_start_moving_ms = 0;
-        g_status.motor = GDO_MOTOR_STATE_OFF;
+        update_motor_state(GDO_MOTOR_STATE_OFF);
         g_status.door_target = g_status.door_position;
     }
 
-    if (g_status.door == GDO_DOOR_STATE_UNKNOWN &&
-        g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1 &&
-        gdo_sync_task_handle) {
-        xTaskNotifyGive(gdo_sync_task_handle);
+    g_status.door = door_state;
+
+    if (was_door_unknown && g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
+        if (gdo_sync_task_handle) {
+            xTaskNotifyGive(gdo_sync_task_handle);
+        } else if (g_protocol_forced &&
+                   g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL &&
+                   !g_status.synced) {
+            // The panel came up after the sync task gave up, and nothing else retries
+            ESP_LOGI(TAG, "Smart wall panel found after sync timeout");
+            g_status.synced = true;
+            g_status.toggle_only = true;
+            queue_event((gdo_event_t){GDO_EVENT_SYNC_COMPLETE});
+        }
     }
 
-    g_status.door = door_state;
     queue_event((gdo_event_t){GDO_EVENT_DOOR_POSITION_UPDATE});
 }
 
@@ -1959,6 +2231,11 @@ static void get_paired_devices(gdo_paired_device_type_t type) {
  * @brief Gets the current status of the GDO.
 */
 inline static esp_err_t get_status() {
+    // Security+ 1.0 has no status request: the wall panel (or the emulation timer) polls
+    // status. Like learn and clear-paired, this is a Security+ 2.0-only command.
+    if (g_status.protocol != GDO_PROTOCOL_SEC_PLUS_V2) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
     return queue_command(GDO_CMD_GET_STATUS, 0, 0, 0);
 }
 
@@ -2029,6 +2306,12 @@ inline static void update_obstruction_state(gdo_obstruction_state_t obstruction_
     ESP_LOGD(TAG, "Obstruction state: %s", gdo_obstruction_state_to_string(obstruction_state));
     g_status.obstruction = obstruction_state;
     queue_event((gdo_event_t){GDO_EVENT_OBST});
+
+    // (Re)start the verify poll from this trip, so its first STATUS lands past the lag.
+    if (obstruction_state == GDO_OBSTRUCTION_STATE_OBSTRUCTED && obst_verify_timer) {
+        esp_timer_stop(obst_verify_timer);
+        esp_timer_start_once(obst_verify_timer, OBST_VERIFY_INTERVAL_MS * 1000);
+    }
 }
 
 /**
@@ -2248,3 +2531,4 @@ inline static esp_err_t queue_event(gdo_event_t event) {
     }
     return ESP_OK;
 }
+

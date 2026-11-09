@@ -17,9 +17,18 @@ idf.py build                 # produces build/esp-idf/gdolib/libgdolib.a
 idf.py -p <PORT> flash monitor
 ```
 
-There is no test suite, linter, or formatter configured. Requires ESP-IDF v4.4+.
+There is no linter or formatter configured. Requires ESP-IDF v4.4+.
 
 The component declares its sources in [CMakeLists.txt](CMakeLists.txt) (`gdo.c`, `gdo_utils.c`, `secplus.c`); new `.c` files must be added there or they will not be compiled.
+
+### Host tests
+
+```sh
+make -C tests/host                    # build and run
+GDO_TEST_LOG=1 make -C tests/host     # also print gdolib's ESP_LOGx output
+```
+
+[tests/host/](tests/host/) compiles the real `gdo.c` (by `#include`, so statics are reachable) against a small fake ESP-IDF in [tests/host/stubs/idf_fake.h](tests/host/stubs/idf_fake.h): a byte-accurate UART RX buffer, FIFO queues, a log of UART writes, and a clock that fires due `esp_timer`s as it advances. Tasks are never started. The shared [tests/host/harness.h](tests/host/harness.h) starts the driver through the public API (setting `synced` directly, since the sync task doesn't run), scripts timed opener traffic, and drives the unmodified `gdo_main_task()`; the fake unwinds out of its `portMAX_DELAY` receive once the script is exhausted. Each test runs in a forked process so function-static state in `gdo.c` starts fresh. One binary per `test_*.c` (picked up automatically): `test_v2` and `test_v1` cover each protocol's decode and commands, `test_api` the lifecycle/setters and door position model, `test_rx_resync` Sec+ v2 RX framing. Add a test here before changing protocol handling or the main loop.
 
 ### Debugging the protocol against a live opener
 
@@ -63,6 +72,7 @@ The `gdo_tx_queue` handle doubles as the "is initialized" flag (see `gdo_init` /
 4. If the opener still doesn't respond → switch to 9600 baud, no parity (`GDO_PROTOCOL_SEC_PLUS_V2`) and run the v2 sync handshake (`GET_STATUS` → `GET_OPENINGS` → `GET_PAIRED_DEVICES`).
 
 Callers can short-circuit this by calling `gdo_set_protocol()` before `gdo_start()` (sets `g_protocol_forced`). For Sec+ v2 they should also call `gdo_set_client_id()` and `gdo_set_rolling_code()` from persisted storage before `gdo_start()` — otherwise the rolling code starts at 0 and the opener will reject commands.
+If `GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL` is explicitly selected, startup listens at the V1 UART settings without transmitting or trying either emulation path. Sync waits up to 5 seconds (`V1_SMART_PANEL_SYNC_TIMEOUT_MS`) for panel status; on timeout it logs an error and reports sync complete with `synced == false`. If the panel is heard later, `update_door_state()` completes the sync itself.
 
 Packet sizing is protocol-dependent: `GDO_PACKET_SIZE` ([gdo_priv.h:30](gdo_priv.h#L30)) returns 19 for v2, 2 for v1.
 
