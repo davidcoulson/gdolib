@@ -151,6 +151,13 @@ static const uint8_t V1_STOP_MAX_PRESSES = 3;
 // esphome-ratgdo holds 500 ms. Kept under the 500 ms spacing of the toggle-only reverse
 // sequence (toggle_with_reverse) so a release never lands on the next press.
 static const uint32_t V1_PRESS_HOLD_MS = 250;
+
+// Sec+ 1.0 door/light/lock press or release: logged at WARN so field logs show every
+// press, release, collision and drop without compiling in the per-byte DEBUG noise.
+static inline bool v1_is_toggle(uint32_t cmd) {
+    return g_status.protocol != GDO_PROTOCOL_SEC_PLUS_V2 &&
+           cmd >= V1_CMD_TOGGLE_DOOR_PRESS && cmd <= V1_CMD_TOGGLE_LOCK_RELEASE;
+}
 // A Sec+ v2 frame follows its break within a few ms; RX pending this long with no RX
 // event means the break was a glitch and no frame is coming.
 static const uint32_t RX_PENDING_STALE_MS = 500;
@@ -2023,7 +2030,7 @@ static void gdo_main_task(void* arg) {
                 break;
             }
             case UART_PARITY_ERR:
-                ESP_LOGD(TAG, "Parity error, check wiring?");
+                ESP_LOGW(TAG, "Parity error, check wiring?");
                 uart_flush_input(g_config.uart_num);
                 rx_buf_index = 0;
                 break;
@@ -2065,11 +2072,20 @@ static void gdo_main_task(void* arg) {
                     // If not synced yet just delete the message as the sync loop will resend it
                     if (!g_status.synced) {
                         xQueueReceive(gdo_tx_queue, &tx_message, 0);
+                        if (v1_is_toggle(tx_message.cmd)) {
+                            ESP_LOGW(TAG, "Dropped %s: bus busy and not synced", v1_cmd_to_string(tx_message.cmd));
+                        }
                         free(tx_message.packet);
                         break;
                     }
 
-                    ESP_LOGD(TAG, "Collision detected, requeuing command");
+                    if (xQueuePeek(gdo_tx_queue, &tx_message, 0) == pdTRUE && v1_is_toggle(tx_message.cmd)) {
+                        ESP_LOGW(TAG, "Collision (rx_pending=%u, rx=%d), requeuing %s queued %" PRIu32 "ms ago",
+                                 rx_pending, gpio_get_level(g_config.uart_rx_pin),
+                                 v1_cmd_to_string(tx_message.cmd), now - tx_message.sent_ms);
+                    } else {
+                        ESP_LOGD(TAG, "Collision detected, requeuing command");
+                    }
                     // Wait 150ms for the collision to clear
                     if (schedule_event(GDO_EVENT_TX_PENDING, 150 * 1000) != ESP_OK) {
                         ESP_LOGE(TAG, "Failed to requeue command");
@@ -2099,8 +2115,13 @@ static void gdo_main_task(void* arg) {
                              cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd), esp_err_to_name(err));
                     // TODO: send message to app about the failure
                 } else {
-                    ESP_LOGD(TAG, "Sent command: %s", g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 ?
-                             cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd));
+                    if (v1_is_toggle(tx_message.cmd)) {
+                        ESP_LOGW(TAG, "Sent %s %" PRIu32 "ms after queueing", v1_cmd_to_string(tx_message.cmd),
+                                 now - tx_message.sent_ms);
+                    } else {
+                        ESP_LOGD(TAG, "Sent command: %s", g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 ?
+                                 cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd));
+                    }
                     last_tx_time = esp_timer_get_time() / 1000;
                 }
 
@@ -2490,6 +2511,7 @@ inline static void update_button_state(gdo_button_state_t button_state) {
     }
 
     if (button_state != g_status.button) {
+        ESP_LOGW(TAG, "Button %s", gdo_button_state_to_string(button_state));
         g_status.button = button_state;
         queue_event((gdo_event_t){GDO_EVENT_BUTTON_UPDATE});
     }

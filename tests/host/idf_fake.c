@@ -99,6 +99,15 @@ BaseType_t xQueueReceive(QueueHandle_t q, void *item, TickType_t ticks) {
     return pdTRUE;
 }
 
+BaseType_t xQueuePeek(QueueHandle_t q, void *item, TickType_t ticks) {
+    (void)ticks;
+    if (q->count == 0) {
+        return pdFALSE;
+    }
+    memcpy(item, q->items + q->head * q->item_size, q->item_size);
+    return pdTRUE;
+}
+
 BaseType_t xQueueReset(QueueHandle_t q) {
     q->head = q->count = 0;
     return pdPASS;

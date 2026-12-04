@@ -79,6 +79,7 @@ BaseType_t xQueueSendToBack(QueueHandle_t q, const void *item, TickType_t ticks)
  * unwinds back to fake_run_until_idle() instead, which is how a test regains control from
  * the never-returning gdo_main_task(). */
 BaseType_t xQueueReceive(QueueHandle_t q, void *item, TickType_t ticks);
+BaseType_t xQueuePeek(QueueHandle_t q, void *item, TickType_t ticks);
 BaseType_t xQueueReset(QueueHandle_t q);
 BaseType_t xTaskCreate(void (*fn)(void *), const char *name, uint32_t stack, void *arg,
                        uint32_t prio, TaskHandle_t *handle);
