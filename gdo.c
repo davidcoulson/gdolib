@@ -175,8 +175,6 @@ static const uint8_t V1_RX_TIMEOUT_SYMBOLS = 2;
 // release is harmless, a lost one is not.
 static const uint32_t V1_RELEASE_COLLISION_MS = 100;
 static const uint8_t V1_RELEASE_MAX_RESENDS = 2;
-// Sec+ 1.0 query byte waiting for the opener's reply (see v1_rx_byte), 0 if none.
-static uint8_t g_v1_rx_query;
 // Last Sec+ 1.0 release sent, to resend it if it collided.
 static uint32_t g_v1_release_cmd;
 static uint32_t g_v1_release_ms;
@@ -1720,10 +1718,8 @@ static void decode_v1_packet(uint8_t *packet) {
         update_button_state(GDO_BUTTON_STATE_PRESSED);
     } else if (cmd == V1_CMD_TOGGLE_DOOR_RELEASE ) {
         update_button_state(GDO_BUTTON_STATE_RELEASED);
-    } else if (cmd >= V1_CMD_TOGGLE_LIGHT_PRESS && cmd <= V1_CMD_TOGGLE_LOCK_RELEASE) {
-        // Panel light/lock button or our own TX echo; the 0x3A reply carries the result.
     } else {
-        // Only 0x36 should land here; anything else means the RX framing is off.
+        // A run of these means RX pairing is off by a byte, so status and releases are misread.
         static uint32_t last_warn_ms, suppressed;
         uint32_t now = esp_timer_get_time() / 1000;
         if (now - last_warn_ms >= 10000) {
@@ -1735,29 +1731,6 @@ static void decode_v1_packet(uint8_t *packet) {
             suppressed++;
         }
     }
-}
-
-/**
- * @brief Feeds one Sec+ 1.0 RX byte to the decoder.
- * @details Toggles (0x30-0x35) and 0x37 are one byte; 0x38-0x3A are a query followed by the
- * opener's one-byte reply. Reading fixed pairs instead let one lone toggle (a wall press)
- * shift every later reply onto the wrong query. Same framing as esphome-ratgdo.
-*/
-static void v1_rx_byte(uint8_t b) {
-    uint8_t pkt[2] = {b, 0};
-    if (g_v1_rx_query) {
-        pkt[0] = g_v1_rx_query;
-        pkt[1] = b;
-        g_v1_rx_query = 0;
-    } else if (b < V1_CMD_TOGGLE_DOOR_PRESS || b > V1_CMD_QUERY_OTHER_STATUS) {
-        ESP_LOGD(TAG, "Ignoring stray V1 byte %02x", b);
-        return;
-    } else if (b >= V1_CMD_QUERY_DOOR_STATUS) {
-        g_v1_rx_query = b;
-        return;
-    }
-    print_buffer(g_status.protocol, pkt, false);
-    decode_v1_packet(pkt);
 }
 
 /**
@@ -1918,6 +1891,7 @@ static void decode_packet(uint8_t *packet) {
 */
 static void gdo_main_task(void* arg) {
     uint8_t rx_buffer[RX_BUFFER_SIZE * 2]; // double the size to prevent overflow
+    uint16_t rx_buf_index = 0;
     uint8_t rx_pending = 0;
     // Last UART_BREAK/UART_DATA event, to spot an rx_pending left set by a break that was
     // never followed by data (see RX_PENDING_STALE_MS).
@@ -2049,15 +2023,42 @@ static void gdo_main_task(void* arg) {
                     if (!v1_rx_timeout_set) {
                         v1_rx_timeout_set = uart_set_rx_timeout(g_config.uart_num, V1_RX_TIMEOUT_SYMBOLS) == ESP_OK;
                     }
-                    uint16_t want = rx_packet_size < sizeof(rx_buffer) ? rx_packet_size : sizeof(rx_buffer);
-                    int bytes_read = uart_read_bytes(g_config.uart_num, rx_buffer, want, 0);
+                    int bytes_read = uart_read_bytes(g_config.uart_num, rx_buffer + rx_buf_index, rx_packet_size, 0);
                     if (bytes_read < 0) {
                         ESP_LOGE(TAG, "RX buffer read error");
-                        g_v1_rx_query = 0;
+                        rx_buf_index = 0;
                         break;
                     }
-                    for (int i = 0; i < bytes_read; i++) {
-                        v1_rx_byte(rx_buffer[i]);
+
+                    rx_buf_index += bytes_read;
+
+                    if (rx_buf_index >= GDO_PACKET_SIZE) {
+                        uint8_t i = 0;
+                        bool odd = rx_buf_index % 2 != 0;
+                        if (odd) {
+                            if (rx_buffer[0] <= V1_CMD_MIN || rx_buffer[0] >= V1_CMD_MAX) {
+                                i = 1; // Skip first byte if it's not a valid command
+                            } else {
+                                // Decrement the buffer index so we don't over read the buffer in the loop
+                                --rx_buf_index;
+                            }
+                        }
+
+                        uint8_t pkt[2];
+                        for (; i < rx_buf_index; i += 2) {
+                            pkt[0] = rx_buffer[i];
+                            pkt[1] = rx_buffer[i + 1];
+                            print_buffer(g_status.protocol, pkt, false);
+                            decode_v1_packet(pkt);
+                        }
+
+                        // if we decremented the buffer index then we need to move the last byte to the start
+                        if (odd && rx_buf_index % 2 == 0) {
+                            rx_buffer[0] = rx_buffer[rx_buf_index];
+                            rx_buf_index = 1;
+                        } else {
+                            rx_buf_index = 0;
+                        }
                     }
                 }
 
@@ -2067,7 +2068,7 @@ static void gdo_main_task(void* arg) {
                 ESP_LOGW(TAG, "Parity error, check wiring?");
                 last_rx_event_ms = esp_timer_get_time() / 1000; // line is busy: holds off the resend below too
                 uart_flush_input(g_config.uart_num);
-                g_v1_rx_query = 0;
+                rx_buf_index = 0;
                 if (g_v1_release_cmd && esp_timer_get_time() / 1000 - g_v1_release_ms < V1_RELEASE_COLLISION_MS &&
                     g_v1_release_resends < V1_RELEASE_MAX_RESENDS) {
                     ESP_LOGW(TAG, "Parity error right after %s, sending it again", v1_cmd_to_string(g_v1_release_cmd));
@@ -2080,12 +2081,12 @@ static void gdo_main_task(void* arg) {
                 ESP_LOGE(TAG, "RX buffer full, flushing.");
                 uart_flush_input(g_config.uart_num);
                 reset_event_queue();
-                g_v1_rx_query = 0;
+                rx_buf_index = 0;
                 break;
             case UART_FIFO_OVF:
                 ESP_LOGE(TAG, "RX FIFO overflow, flushing.");
                 uart_flush_input(g_config.uart_num);
-                g_v1_rx_query = 0;
+                rx_buf_index = 0;
                 reset_event_queue();
                 break;
             case GDO_EVENT_TX_PENDING: {

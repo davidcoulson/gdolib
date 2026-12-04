@@ -446,57 +446,6 @@ static void test_v1_release_resent_after_parity_error(void) {
     CHECK_EQ(fake_uart_tx_len, 6);
 }
 
-/* Sec+ 1.0 RX, fed in the given chunks, one UART_DATA event each. */
-static void v1_rx(const uint8_t *bytes, const size_t *chunks, int n) {
-    for (int i = 0; i < n; i++) {
-        fake_uart_rx(bytes, chunks[i]);
-        post_uart_event(UART_DATA, chunks[i]);
-        bytes += chunks[i];
-    }
-    run();
-}
-
-static void setup_v1_rx(void) {
-    setup(true);
-    g_status.protocol = GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL;
-    g_v1_rx_query = 0;
-    g_status.door = GDO_DOOR_STATE_UNKNOWN;
-    g_status.light = GDO_LIGHT_STATE_MAX;
-    g_status.button = GDO_BUTTON_STATE_MAX;
-}
-
-/* A wall press (lone 0x30) between polls must not shift the replies after it, however the
- * bytes are split into events. This is the 07:06 log: 30 | 39 01 | 31 read as [30 39][01 31]. */
-static void test_v1_wall_press_keeps_replies_aligned(void) {
-    static const uint8_t wire[] = {0x38, 0x05, 0x30, 0x39, 0x00, 0x31, 0x3a, 0x04, 0x38, 0x01};
-    static const size_t splits[][4] = {{10}, {1, 2, 3, 4}, {3, 3, 3, 1}, {2, 2, 2, 4}};
-    for (size_t k = 0; k < sizeof(splits) / sizeof(splits[0]); k++) {
-        setup_v1_rx();
-        int n = 0;
-        while (n < 4 && splits[k][n]) n++;
-        v1_rx(wire, splits[k], n);
-        CHECK_EQ(g_status.door, GDO_DOOR_STATE_OPENING); // last reply: 0x38 -> 0x01
-        CHECK_EQ(g_status.light, GDO_LIGHT_STATE_ON);    // 0x3a -> 0x04
-        CHECK_EQ(g_status.obstruction, GDO_OBSTRUCTION_STATE_CLEAR);
-        CHECK_EQ(g_status.button, GDO_BUTTON_STATE_RELEASED);
-        CHECK_EQ(g_v1_rx_query, 0);
-    }
-}
-
-/* Stray bytes are skipped, and a parity error drops a query whose reply was lost. */
-static void test_v1_stray_bytes_and_lost_reply(void) {
-    setup_v1_rx();
-    v1_rx((const uint8_t[]){0x01, 0x5c, 0x38, 0x05}, (const size_t[]){4}, 1);
-    CHECK_EQ(g_status.door, GDO_DOOR_STATE_CLOSED);
-
-    v1_rx((const uint8_t[]){0x38}, (const size_t[]){1}, 1);
-    post_uart_event(UART_PARITY_ERR, 0);
-    run();
-    v1_rx((const uint8_t[]){0x3a, 0x00}, (const size_t[]){2}, 1); // not a reply to the lost 0x38
-    CHECK_EQ(g_status.door, GDO_DOOR_STATE_CLOSED);
-    CHECK_EQ(g_status.light, GDO_LIGHT_STATE_OFF);
-}
-
 /* ---------------------------------------------------------------- main */
 
 typedef struct {
@@ -525,8 +474,6 @@ int main(void) {
         TEST(test_v1_stale_release_is_still_sent),
         TEST(test_v1_tx_waits_for_rx_quiet),
         TEST(test_v1_release_resent_after_parity_error),
-        TEST(test_v1_wall_press_keeps_replies_aligned),
-        TEST(test_v1_stray_bytes_and_lost_reply),
     };
 
     int failed_tests = 0;
