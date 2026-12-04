@@ -366,6 +366,7 @@ static void setup_v1_press_release(void) {
     setup(true);
     fake_on_idle = fake_fire_next_timer;
     g_status.protocol = GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL;
+    g_v1_release_cmd = 0;
     CHECK_EQ(queue_v1_command(V1_CMD_TOGGLE_DOOR_PRESS), ESP_OK);
     CHECK_EQ(queue_v1_command(V1_CMD_TOGGLE_DOOR_RELEASE), ESP_OK);
 }
@@ -403,6 +404,48 @@ static void test_v1_stale_release_is_still_sent(void) {
     check_sent((const uint8_t[]){V1_CMD_TOGGLE_DOOR_RELEASE}, 1);
 }
 
+/* Panel traffic just before a press: the press waits for the gap after it, then goes out. */
+static void test_v1_tx_waits_for_rx_quiet(void) {
+    setup_v1_press_release();
+    xQueueReset(gdo_event_queue);
+    fake_uart_rx((const uint8_t[]){V1_CMD_QUERY_DOOR_STATUS, 0x05}, 2);
+    post_uart_event(UART_DATA, 2);
+    queue_event((gdo_event_t){GDO_EVENT_TX_PENDING});
+    uint32_t rx_ms = esp_timer_get_time() / 1000;
+
+    fake_on_idle = NULL; // no timers fire: the press must not go out yet
+    run();
+    CHECK_EQ(fake_uart_tx_len, 0);
+
+    fake_on_idle = fake_fire_next_timer;
+    run();
+    CHECK(esp_timer_get_time() / 1000 - rx_ms >= V1_RX_QUIET_MS);
+    check_sent((const uint8_t[]){V1_CMD_TOGGLE_DOOR_PRESS, V1_CMD_TOGGLE_DOOR_RELEASE}, 2);
+}
+
+/* A parity error right after a release resends it, at most twice; a late one does not. */
+static void test_v1_release_resent_after_parity_error(void) {
+    setup_v1_press_release();
+    run();
+    check_sent((const uint8_t[]){V1_CMD_TOGGLE_DOOR_PRESS, V1_CMD_TOGGLE_DOOR_RELEASE}, 2);
+
+    for (int i = 0; i < 3; i++) {
+        post_uart_event(UART_PARITY_ERR, 0);
+        run();
+    }
+    check_sent((const uint8_t[]){V1_CMD_TOGGLE_DOOR_PRESS, V1_CMD_TOGGLE_DOOR_RELEASE,
+                                 V1_CMD_TOGGLE_DOOR_RELEASE, V1_CMD_TOGGLE_DOOR_RELEASE}, 4);
+
+    // Next press resets the count; a parity error long after its release changes nothing.
+    CHECK_EQ(queue_v1_command(V1_CMD_TOGGLE_DOOR_PRESS), ESP_OK);
+    CHECK_EQ(queue_v1_command(V1_CMD_TOGGLE_DOOR_RELEASE), ESP_OK);
+    run();
+    fake_set_time_ms(esp_timer_get_time() / 1000 + 500);
+    post_uart_event(UART_PARITY_ERR, 0);
+    run();
+    CHECK_EQ(fake_uart_tx_len, 6);
+}
+
 /* ---------------------------------------------------------------- main */
 
 typedef struct {
@@ -429,6 +472,8 @@ int main(void) {
         TEST(test_v1_commands_survive_event_queue_reset),
         TEST(test_v1_lost_tx_event_does_not_strand_release),
         TEST(test_v1_stale_release_is_still_sent),
+        TEST(test_v1_tx_waits_for_rx_quiet),
+        TEST(test_v1_release_resent_after_parity_error),
     };
 
     int failed_tests = 0;

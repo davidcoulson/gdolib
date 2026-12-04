@@ -163,6 +163,22 @@ static inline bool v1_is_toggle(uint32_t cmd) {
 static inline bool v1_is_release(uint32_t cmd) {
     return v1_is_toggle(cmd) && (cmd & 1);
 }
+// Sec+ 1.0 smart panel and opener talk in query/response bursts. A byte sent over one is
+// garbled; a garbled release leaves the opener seeing a held button, and it then ignores the
+// wall button. So only send once RX has been quiet this long after the last UART_DATA event,
+// which lands V1_RX_TIMEOUT_SYMBOLS byte times (~18 ms) after the last byte: ~58 ms of
+// silence in all (esphome-ratgdo waits 50 ms).
+static const uint32_t V1_RX_QUIET_MS = 40;
+// The UART default is 10 byte times, ~90 ms at 1200 baud, too late to find the gap.
+static const uint8_t V1_RX_TIMEOUT_SYMBOLS = 2;
+// A parity error this soon after a release means it collided: send it again. A repeated
+// release is harmless, a lost one is not.
+static const uint32_t V1_RELEASE_COLLISION_MS = 100;
+static const uint8_t V1_RELEASE_MAX_RESENDS = 2;
+// Last Sec+ 1.0 release sent, to resend it if it collided.
+static uint32_t g_v1_release_cmd;
+static uint32_t g_v1_release_ms;
+static uint8_t g_v1_release_resends;
 // A Sec+ v2 frame follows its break within a few ms; RX pending this long with no RX
 // event means the break was a glitch and no frame is coming.
 static const uint32_t RX_PENDING_STALE_MS = 500;
@@ -1880,6 +1896,7 @@ static void gdo_main_task(void* arg) {
     // Last UART_BREAK/UART_DATA event, to spot an rx_pending left set by a break that was
     // never followed by data (see RX_PENDING_STALE_MS).
     uint32_t last_rx_event_ms = 0;
+    bool v1_rx_timeout_set = false;
     gdo_tx_message_t tx_message = {};
     gdo_event_t event = {};
     gdo_cb_event_t cb_event = GDO_CB_EVENT_MAX;
@@ -2003,6 +2020,9 @@ static void gdo_main_task(void* arg) {
                     }
                 } else if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
                     ESP_LOGV(TAG, "RX Secplus V1 data packet; %u bytes", rx_packet_size);
+                    if (!v1_rx_timeout_set) {
+                        v1_rx_timeout_set = uart_set_rx_timeout(g_config.uart_num, V1_RX_TIMEOUT_SYMBOLS) == ESP_OK;
+                    }
                     int bytes_read = uart_read_bytes(g_config.uart_num, rx_buffer + rx_buf_index, rx_packet_size, 0);
                     if (bytes_read < 0) {
                         ESP_LOGE(TAG, "RX buffer read error");
@@ -2046,8 +2066,16 @@ static void gdo_main_task(void* arg) {
             }
             case UART_PARITY_ERR:
                 ESP_LOGW(TAG, "Parity error, check wiring?");
+                last_rx_event_ms = esp_timer_get_time() / 1000; // line is busy: holds off the resend below too
                 uart_flush_input(g_config.uart_num);
                 rx_buf_index = 0;
+                if (g_v1_release_cmd && esp_timer_get_time() / 1000 - g_v1_release_ms < V1_RELEASE_COLLISION_MS &&
+                    g_v1_release_resends < V1_RELEASE_MAX_RESENDS) {
+                    ESP_LOGW(TAG, "Parity error right after %s, sending it again", v1_cmd_to_string(g_v1_release_cmd));
+                    g_v1_release_resends++;
+                    queue_v1_command((gdo_v1_command_t)g_v1_release_cmd);
+                    g_v1_release_cmd = 0;
+                }
                 break;
             case UART_BUFFER_FULL:
                 ESP_LOGE(TAG, "RX buffer full, flushing.");
@@ -2068,6 +2096,14 @@ static void gdo_main_task(void* arg) {
                     err = schedule_event(GDO_EVENT_TX_PENDING,(g_tx_delay_ms - (now - last_tx_time)) * 1000);
                     if (err != ESP_OK) {
                         ESP_LOGE(TAG, "Failed to schedule TX pending event, %s", esp_err_to_name(err));
+                    }
+                    break;
+                }
+
+                if ((g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) && now - last_rx_event_ms < V1_RX_QUIET_MS) {
+                    ESP_LOGD(TAG, "TX pending, waiting for RX quiet, %" PRIu32 "ms since last RX", now - last_rx_event_ms);
+                    if (schedule_event(GDO_EVENT_TX_PENDING, (V1_RX_QUIET_MS - (now - last_rx_event_ms)) * 1000) != ESP_OK) {
+                        ESP_LOGE(TAG, "Failed to schedule TX pending event");
                     }
                     break;
                 }
@@ -2142,6 +2178,12 @@ static void gdo_main_task(void* arg) {
                                  cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd));
                     }
                     last_tx_time = esp_timer_get_time() / 1000;
+                    if (v1_is_release(tx_message.cmd)) {
+                        g_v1_release_cmd = tx_message.cmd;
+                        g_v1_release_ms = last_tx_time;
+                    } else if (v1_is_toggle(tx_message.cmd)) {
+                        g_v1_release_resends = 0;
+                    }
                 }
 
                 // Each queued command normally has its own TX_PENDING event, but one lost to a full

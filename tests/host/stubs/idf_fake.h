@@ -181,6 +181,7 @@ int uart_write_bytes(uart_port_t num, const void *buf, size_t len);
 esp_err_t uart_wait_tx_done(uart_port_t num, TickType_t ticks);
 esp_err_t uart_flush(uart_port_t num);
 esp_err_t uart_flush_input(uart_port_t num);
+esp_err_t uart_set_rx_timeout(uart_port_t num, uint8_t tout_thresh);
 
 /* ---- test controls ---- */
 void fake_reset(void);

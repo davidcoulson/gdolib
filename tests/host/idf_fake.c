@@ -241,6 +241,7 @@ esp_err_t uart_driver_install(uart_port_t num, int rx_size, int tx_size, int que
     return ESP_OK;
 }
 esp_err_t uart_driver_delete(uart_port_t num) { (void)num; return ESP_OK; }
+esp_err_t uart_set_rx_timeout(uart_port_t num, uint8_t tout) { (void)num; (void)tout; return ESP_OK; }
 esp_err_t uart_set_baudrate(uart_port_t num, uint32_t baud) { (void)num; (void)baud; return ESP_OK; }
 esp_err_t uart_set_parity(uart_port_t num, uart_parity_t parity) { (void)num; (void)parity; return ESP_OK; }
 esp_err_t uart_wait_tx_done(uart_port_t num, TickType_t ticks) { (void)num; (void)ticks; return ESP_OK; }
