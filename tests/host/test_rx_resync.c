@@ -446,6 +446,22 @@ static void test_v1_release_resent_after_parity_error(void) {
     CHECK_EQ(fake_uart_tx_len, 6);
 }
 
+/* The raw V1 trace dumps 3 back-to-back windows after boot, then goes idle until an event. */
+static void test_v1_trace_windows(void) {
+    g_v1_trace_countdown = V1_TRACE_LEN;
+    g_v1_trace_dumps = 0;
+    for (int i = 0; i < 4 * V1_TRACE_LEN; i++) {
+        v1_trace_byte(0x38 + (i & 1), 1000 + i * 10);
+    }
+    CHECK_EQ(g_v1_trace_dumps, 3);
+    CHECK_EQ(g_v1_trace_countdown, -1);
+    v1_trace_request();
+    for (int i = 0; i < V1_TRACE_LEN / 2; i++) {
+        v1_trace_byte(0x30, 5000);
+    }
+    CHECK_EQ(g_v1_trace_dumps, 4);
+}
+
 /* ---------------------------------------------------------------- main */
 
 typedef struct {
@@ -474,6 +490,7 @@ int main(void) {
         TEST(test_v1_stale_release_is_still_sent),
         TEST(test_v1_tx_waits_for_rx_quiet),
         TEST(test_v1_release_resent_after_parity_error),
+        TEST(test_v1_trace_windows),
     };
 
     int failed_tests = 0;

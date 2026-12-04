@@ -179,6 +179,60 @@ static const uint8_t V1_RELEASE_MAX_RESENDS = 2;
 static uint32_t g_v1_release_cmd;
 static uint32_t g_v1_release_ms;
 static uint8_t g_v1_release_resends;
+
+// Sec+ 1.0 raw RX trace, to see the real byte framing on a live bus. The last V1_TRACE_LEN
+// bytes, each with the time of the UART_DATA event that brought it, logged at WARN: the
+// first 3 windows after boot back to back, then every 10 min, and around each button press,
+// unhandled byte or parity error. Debug aid: remove once the framing is settled.
+#define V1_TRACE_LEN 48
+static struct { uint8_t b; uint32_t ms; } g_v1_trace[V1_TRACE_LEN];
+static uint8_t g_v1_trace_head;
+static int16_t g_v1_trace_countdown = V1_TRACE_LEN; // bytes until the next dump; -1 idle
+static uint8_t g_v1_trace_dumps;
+static uint32_t g_v1_trace_last_ms;
+
+static void v1_trace_dump(void) {
+    char out[V1_TRACE_LEN * 3 + V1_TRACE_LEN * 8 + 1];
+    int len = 0;
+    uint32_t prev = 0;
+    for (int i = 0; i < V1_TRACE_LEN; i++) {
+        const uint8_t k = (g_v1_trace_head + i) % V1_TRACE_LEN;
+        if (!g_v1_trace[k].ms) {
+            continue; // not filled yet
+        }
+        if (g_v1_trace[k].ms != prev) {
+            len += snprintf(out + len, sizeof(out) - len, prev ? " +%" PRIu32 ":" : " @%" PRIu32 ":",
+                            prev ? g_v1_trace[k].ms - prev : g_v1_trace[k].ms);
+            prev = g_v1_trace[k].ms;
+        }
+        len += snprintf(out + len, sizeof(out) - len, " %02x", g_v1_trace[k].b);
+        if (len >= (int)sizeof(out)) {
+            break;
+        }
+    }
+    g_v1_trace_dumps++;
+    ESP_LOGW(TAG, "V1 RX trace %u:%s", g_v1_trace_dumps, out);
+}
+
+// Dumps once half a window more has arrived, so the trace shows both sides of the event.
+static void v1_trace_request(void) {
+    if (g_v1_trace_countdown < 0 || g_v1_trace_countdown > V1_TRACE_LEN / 2) {
+        g_v1_trace_countdown = V1_TRACE_LEN / 2;
+    }
+}
+
+static void v1_trace_byte(uint8_t b, uint32_t ms) {
+    g_v1_trace[g_v1_trace_head] = (typeof(g_v1_trace[0])){b, ms ? ms : 1};
+    g_v1_trace_head = (g_v1_trace_head + 1) % V1_TRACE_LEN;
+    if (g_v1_trace_countdown < 0 && ms - g_v1_trace_last_ms >= 600000) {
+        g_v1_trace_countdown = V1_TRACE_LEN;
+    }
+    if (g_v1_trace_countdown > 0 && --g_v1_trace_countdown == 0) {
+        v1_trace_dump();
+        g_v1_trace_last_ms = ms;
+        g_v1_trace_countdown = g_v1_trace_dumps < 3 ? V1_TRACE_LEN : -1;
+    }
+}
 // A Sec+ v2 frame follows its break within a few ms; RX pending this long with no RX
 // event means the break was a glitch and no frame is coming.
 static const uint32_t RX_PENDING_STALE_MS = 500;
@@ -1716,12 +1770,15 @@ static void decode_v1_packet(uint8_t *packet) {
         update_obstruction_state(resp == 0 ? GDO_OBSTRUCTION_STATE_CLEAR : GDO_OBSTRUCTION_STATE_OBSTRUCTED);
     } else if (cmd == V1_CMD_TOGGLE_DOOR_PRESS) {
         update_button_state(GDO_BUTTON_STATE_PRESSED);
+        v1_trace_request();
     } else if (cmd == V1_CMD_TOGGLE_DOOR_RELEASE ) {
         update_button_state(GDO_BUTTON_STATE_RELEASED);
+        v1_trace_request();
     } else {
         // A run of these means RX pairing is off by a byte, so status and releases are misread.
         static uint32_t last_warn_ms, suppressed;
         uint32_t now = esp_timer_get_time() / 1000;
+        v1_trace_request();
         if (now - last_warn_ms >= 10000) {
             ESP_LOGW(TAG, "Unhandled V1 command: %02x, resp: %02x (%" PRIu32 " more since last warning)",
                      cmd, resp, suppressed);
@@ -2030,6 +2087,10 @@ static void gdo_main_task(void* arg) {
                         break;
                     }
 
+                    uint32_t rx_ms = esp_timer_get_time() / 1000;
+                    for (int k = 0; k < bytes_read; k++) {
+                        v1_trace_byte(rx_buffer[rx_buf_index + k], rx_ms);
+                    }
                     rx_buf_index += bytes_read;
 
                     if (rx_buf_index >= GDO_PACKET_SIZE) {
@@ -2066,6 +2127,9 @@ static void gdo_main_task(void* arg) {
             }
             case UART_PARITY_ERR:
                 ESP_LOGW(TAG, "Parity error, check wiring?");
+                if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
+                    v1_trace_request();
+                }
                 last_rx_event_ms = esp_timer_get_time() / 1000; // line is busy: holds off the resend below too
                 uart_flush_input(g_config.uart_num);
                 rx_buf_index = 0;
