@@ -67,6 +67,7 @@ static esp_err_t gdo_v1_toggle_cmd(gdo_v1_command_t cmd);
 static esp_err_t gdo_park_tx_pin(void);
 static void v1_stop_timer_cb(void *arg);
 static esp_err_t queue_event(gdo_event_t event);
+static void reset_event_queue(void);
 
 
 /******************************** GLOBAL VARIABLES ************************************/
@@ -157,6 +158,10 @@ static const uint32_t V1_PRESS_HOLD_MS = 250;
 static inline bool v1_is_toggle(uint32_t cmd) {
     return g_status.protocol != GDO_PROTOCOL_SEC_PLUS_V2 &&
            cmd >= V1_CMD_TOGGLE_DOOR_PRESS && cmd <= V1_CMD_TOGGLE_LOCK_RELEASE;
+}
+// Releases are the odd toggle bytes. One left unsent leaves the opener seeing a held button.
+static inline bool v1_is_release(uint32_t cmd) {
+    return v1_is_toggle(cmd) && (cmd & 1);
 }
 // A Sec+ v2 frame follows its break within a few ms; RX pending this long with no RX
 // event means the break was a glitch and no frame is coming.
@@ -996,7 +1001,7 @@ static void gdo_sync_task(void* arg) {
         uart_set_baudrate(g_config.uart_num, 1200);
         uart_set_parity(g_config.uart_num, UART_PARITY_EVEN);
         uart_flush(g_config.uart_num);
-        xQueueReset(gdo_event_queue);
+        reset_event_queue();
 
         // Delay forever if there is a smart panel connected to allow it to come online and sync before we do anything.
         ulTaskNotifyTake(pdTRUE, g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL ? portMAX_DELAY : pdMS_TO_TICKS(2500));
@@ -1017,7 +1022,7 @@ static void gdo_sync_task(void* arg) {
                 goto done;
             } else {
                 uart_flush(g_config.uart_num);
-                xQueueReset(gdo_event_queue);
+                reset_event_queue();
                 esp_timer_start_periodic(v1_status_timer, 250 * 1000);
             }
 
@@ -1043,7 +1048,7 @@ static void gdo_sync_task(void* arg) {
     uart_set_baudrate(g_config.uart_num, 9600);
     uart_set_parity(g_config.uart_num, UART_PARITY_DISABLE);
     uart_flush(g_config.uart_num);
-    xQueueReset(gdo_event_queue);
+    reset_event_queue();
 
     for (;;) {
         if ((esp_timer_get_time() / 1000) > timeout) {
@@ -1698,7 +1703,17 @@ static void decode_v1_packet(uint8_t *packet) {
     } else if (cmd == V1_CMD_TOGGLE_DOOR_RELEASE ) {
         update_button_state(GDO_BUTTON_STATE_RELEASED);
     } else {
-        ESP_LOGD(TAG, "Unhandled command: %02x, resp: %02x", cmd, resp);
+        // A run of these means RX pairing is off by a byte, so status and releases are misread.
+        static uint32_t last_warn_ms, suppressed;
+        uint32_t now = esp_timer_get_time() / 1000;
+        if (now - last_warn_ms >= 10000) {
+            ESP_LOGW(TAG, "Unhandled V1 command: %02x, resp: %02x (%" PRIu32 " more since last warning)",
+                     cmd, resp, suppressed);
+            last_warn_ms = now;
+            suppressed = 0;
+        } else {
+            suppressed++;
+        }
     }
 }
 
@@ -2037,14 +2052,14 @@ static void gdo_main_task(void* arg) {
             case UART_BUFFER_FULL:
                 ESP_LOGE(TAG, "RX buffer full, flushing.");
                 uart_flush_input(g_config.uart_num);
-                xQueueReset(gdo_event_queue);
+                reset_event_queue();
                 rx_buf_index = 0;
                 break;
             case UART_FIFO_OVF:
                 ESP_LOGE(TAG, "RX FIFO overflow, flushing.");
                 uart_flush_input(g_config.uart_num);
                 rx_buf_index = 0;
-                xQueueReset(gdo_event_queue);
+                reset_event_queue();
                 break;
             case GDO_EVENT_TX_PENDING: {
                 uint32_t now = esp_timer_get_time() / 1000;
@@ -2071,11 +2086,13 @@ static void gdo_main_task(void* arg) {
                 if (rx_pending || gpio_get_level(g_config.uart_rx_pin)) {
                     // If not synced yet just delete the message as the sync loop will resend it
                     if (!g_status.synced) {
-                        xQueueReceive(gdo_tx_queue, &tx_message, 0);
-                        if (v1_is_toggle(tx_message.cmd)) {
-                            ESP_LOGW(TAG, "Dropped %s: bus busy and not synced", v1_cmd_to_string(tx_message.cmd));
+                        // Unchecked, an empty queue left tx_message holding an already-freed packet.
+                        if (xQueueReceive(gdo_tx_queue, &tx_message, 0) == pdTRUE) {
+                            if (v1_is_toggle(tx_message.cmd)) {
+                                ESP_LOGW(TAG, "Dropped %s: bus busy and not synced", v1_cmd_to_string(tx_message.cmd));
+                            }
+                            free(tx_message.packet);
                         }
-                        free(tx_message.packet);
                         break;
                     }
 
@@ -2095,7 +2112,8 @@ static void gdo_main_task(void* arg) {
 
                 err = ESP_OK;
                 if (xQueueReceive(gdo_tx_queue, &tx_message, 0) == pdTRUE) {
-                    if (now - tx_message.sent_ms > 3000) {
+                    // A late release is harmless; a dropped one leaves the button held.
+                    if (now - tx_message.sent_ms > 3000 && !v1_is_release(tx_message.cmd)) {
                         err = ESP_ERR_TIMEOUT;
                     } else {
                         uint8_t retry_count = 2;
@@ -2106,8 +2124,9 @@ static void gdo_main_task(void* arg) {
 
                     free(tx_message.packet);
                 } else {
-                    ESP_LOGE(TAG, "TX queue empty, no message to send.");
-                    err = ESP_ERR_INVALID_ARG;
+                    // Expected: a re-arm below or in reset_event_queue() can leave a spare event.
+                    ESP_LOGD(TAG, "TX queue empty, no message to send.");
+                    break;
                 }
 
                 if (err != ESP_OK) {
@@ -2125,6 +2144,11 @@ static void gdo_main_task(void* arg) {
                     last_tx_time = esp_timer_get_time() / 1000;
                 }
 
+                // Each queued command normally has its own TX_PENDING event, but one lost to a full
+                // queue or a failed timer would strand it; keep sending while any are waiting.
+                if (uxQueueMessagesWaiting(gdo_tx_queue) > 0) {
+                    queue_event((gdo_event_t){GDO_EVENT_TX_PENDING});
+                }
                 break;
             }
             case GDO_EVENT_SYNC_COMPLETE:
@@ -2635,4 +2659,18 @@ inline static esp_err_t queue_event(gdo_event_t event) {
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
+}
+
+/**
+ * @brief Empties the event queue, then re-arms TX if commands are still waiting. A reset drops
+ * their TX_PENDING events; without one, the queued bytes (often a Sec+ 1.0 release) would sit
+ * until the next command and every later command would go out one event late until reboot.
+*/
+static void reset_event_queue(void) {
+    xQueueReset(gdo_event_queue);
+    if (uxQueueMessagesWaiting(gdo_tx_queue) > 0) {
+        ESP_LOGW(TAG, "Event queue reset with %u command(s) waiting, re-arming TX",
+                 (unsigned)uxQueueMessagesWaiting(gdo_tx_queue));
+        queue_event((gdo_event_t){GDO_EVENT_TX_PENDING});
+    }
 }

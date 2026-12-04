@@ -23,6 +23,8 @@
 bool fake_log_enabled;
 int fake_uart_flush_count;
 int fake_uart_frames_written;
+uint8_t fake_uart_tx_log[64];
+int fake_uart_tx_len;
 void (*fake_on_queue_send)(QueueHandle_t q, const void *item);
 bool (*fake_on_idle)(void);
 
@@ -108,6 +110,8 @@ BaseType_t xQueuePeek(QueueHandle_t q, void *item, TickType_t ticks) {
     return pdTRUE;
 }
 
+uint32_t uxQueueMessagesWaiting(QueueHandle_t q) { return q->count; }
+
 BaseType_t xQueueReset(QueueHandle_t q) {
     q->head = q->count = 0;
     return pdPASS;
@@ -135,18 +139,76 @@ void vTaskDelay(TickType_t ticks) { s_time_ms += ticks; }
 BaseType_t xTaskNotifyGive(TaskHandle_t task) { (void)task; return pdPASS; }
 uint32_t ulTaskNotifyTake(BaseType_t clear, TickType_t ticks) { (void)clear; (void)ticks; return 0; }
 
-/* ---- timers: created and armed, but never fired ---- */
-struct fake_timer { int unused; };
+/* ---- timers: one-shots fire only when a test calls fake_fire_next_timer(); periodic never ---- */
+struct fake_timer {
+    void (*cb)(void *);
+    void *arg;
+    bool armed;
+    uint32_t due_ms;
+};
+#define FAKE_MAX_TIMERS 64
+static struct fake_timer *s_timers[FAKE_MAX_TIMERS];
+
 int64_t esp_timer_get_time(void) { return (int64_t)s_time_ms * 1000; }
 esp_err_t esp_timer_create(const esp_timer_create_args_t *args, esp_timer_handle_t *out) {
-    (void)args;
-    *out = calloc(1, sizeof(struct fake_timer));
+    struct fake_timer *t = calloc(1, sizeof(*t));
+    t->cb = args->callback;
+    t->arg = args->arg;
+    for (int i = 0; i < FAKE_MAX_TIMERS; i++) {
+        if (!s_timers[i]) {
+            s_timers[i] = t;
+            break;
+        }
+    }
+    *out = t;
     return ESP_OK;
 }
-esp_err_t esp_timer_start_once(esp_timer_handle_t t, uint64_t us) { (void)t; (void)us; return ESP_OK; }
+esp_err_t esp_timer_start_once(esp_timer_handle_t t, uint64_t us) {
+    if (!t) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    t->armed = true;
+    t->due_ms = s_time_ms + (uint32_t)(us / 1000);
+    return ESP_OK;
+}
 esp_err_t esp_timer_start_periodic(esp_timer_handle_t t, uint64_t us) { (void)t; (void)us; return ESP_OK; }
-esp_err_t esp_timer_stop(esp_timer_handle_t t) { (void)t; return ESP_OK; }
-esp_err_t esp_timer_delete(esp_timer_handle_t t) { free(t); return ESP_OK; }
+esp_err_t esp_timer_stop(esp_timer_handle_t t) {
+    if (!t) {
+        return ESP_ERR_INVALID_ARG; // as ESP-IDF does
+    }
+    t->armed = false;
+    return ESP_OK;
+}
+esp_err_t esp_timer_delete(esp_timer_handle_t t) {
+    if (!t) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    for (int i = 0; i < FAKE_MAX_TIMERS; i++) {
+        if (s_timers[i] == t) {
+            s_timers[i] = NULL;
+        }
+    }
+    free(t);
+    return ESP_OK;
+}
+
+bool fake_fire_next_timer(void) {
+    struct fake_timer *next = NULL;
+    for (int i = 0; i < FAKE_MAX_TIMERS; i++) {
+        if (s_timers[i] && s_timers[i]->armed && (!next || s_timers[i]->due_ms < next->due_ms)) {
+            next = s_timers[i];
+        }
+    }
+    if (!next) {
+        return false;
+    }
+    if (next->due_ms > s_time_ms) {
+        s_time_ms = next->due_ms;
+    }
+    next->armed = false;
+    next->cb(next->arg);
+    return true;
+}
 
 /* ---- gpio ---- */
 esp_err_t gpio_config(const gpio_config_t *cfg) { (void)cfg; return ESP_OK; }
@@ -187,6 +249,9 @@ int uart_write_bytes(uart_port_t num, const void *buf, size_t len) {
     if (len == 19) {
         fake_uart_frames_written++;
     }
+    for (size_t i = 0; i < len && fake_uart_tx_len < (int)sizeof(fake_uart_tx_log); i++) {
+        fake_uart_tx_log[fake_uart_tx_len++] = ((const uint8_t *)buf)[i];
+    }
     return (int)len;
 }
 
@@ -215,6 +280,7 @@ void fake_reset(void) {
     s_rx_head = s_rx_len = 0;
     fake_uart_flush_count = 0;
     fake_uart_frames_written = 0;
+    fake_uart_tx_len = 0;
     fake_on_queue_send = NULL;
     fake_on_idle = NULL;
 }

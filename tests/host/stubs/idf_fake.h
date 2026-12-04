@@ -81,6 +81,7 @@ BaseType_t xQueueSendToBack(QueueHandle_t q, const void *item, TickType_t ticks)
 BaseType_t xQueueReceive(QueueHandle_t q, void *item, TickType_t ticks);
 BaseType_t xQueuePeek(QueueHandle_t q, void *item, TickType_t ticks);
 BaseType_t xQueueReset(QueueHandle_t q);
+uint32_t uxQueueMessagesWaiting(QueueHandle_t q);
 BaseType_t xTaskCreate(void (*fn)(void *), const char *name, uint32_t stack, void *arg,
                        uint32_t prio, TaskHandle_t *handle);
 void vTaskDelete(TaskHandle_t task);
@@ -191,6 +192,12 @@ uint32_t fake_queue_depth(QueueHandle_t q);
 extern int fake_uart_flush_count;
 /* Writes of a whole Sec+ v2 frame; transmit_packet() flushes RX once after each. */
 extern int fake_uart_frames_written;
+/* Every byte written to the UART, in order (capped at 64). */
+extern uint8_t fake_uart_tx_log[64];
+extern int fake_uart_tx_len;
+/* Fires the earliest armed one-shot timer, advancing the clock to its due time if later.
+ * Returns false when none is armed. */
+bool fake_fire_next_timer(void);
 /* Runs fn (a never-returning task loop) until it blocks on an empty queue and fake_on_idle
  * (if set) declines to supply more work by returning false. */
 void fake_run_until_idle(void (*fn)(void *), void *arg);

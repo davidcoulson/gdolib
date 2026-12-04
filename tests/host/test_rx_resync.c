@@ -359,6 +359,50 @@ static void test_oversized_packet_drops_leading_bytes(void) {
     CHECK_EQ(s_get_status_queued, 0);
 }
 
+/* ---------------------------------------------------------------- Sec+ 1.0 TX */
+
+/* A synced V1 smart-panel bus with a press and its release queued; scheduled TX events fire. */
+static void setup_v1_press_release(void) {
+    setup(true);
+    fake_on_idle = fake_fire_next_timer;
+    g_status.protocol = GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL;
+    CHECK_EQ(queue_v1_command(V1_CMD_TOGGLE_DOOR_PRESS), ESP_OK);
+    CHECK_EQ(queue_v1_command(V1_CMD_TOGGLE_DOOR_RELEASE), ESP_OK);
+}
+
+static void check_sent(const uint8_t *bytes, int len) {
+    CHECK_EQ(fake_uart_tx_len, len);
+    for (int i = 0; i < len && i < fake_uart_tx_len; i++) {
+        CHECK_EQ(fake_uart_tx_log[i], bytes[i]);
+    }
+    CHECK_EQ(tx_queue_depth(), 0);
+}
+
+/* An RX overflow resets the event queue; the waiting press and release must still go out. */
+static void test_v1_commands_survive_event_queue_reset(void) {
+    setup_v1_press_release();
+    reset_event_queue();
+    run();
+    check_sent((const uint8_t[]){V1_CMD_TOGGLE_DOOR_PRESS, V1_CMD_TOGGLE_DOOR_RELEASE}, 2);
+}
+
+/* A lost TX_PENDING event must not strand the release behind it. */
+static void test_v1_lost_tx_event_does_not_strand_release(void) {
+    setup_v1_press_release();
+    gdo_event_t lost;
+    CHECK(xQueueReceive(gdo_event_queue, &lost, 0) == pdTRUE);
+    run();
+    check_sent((const uint8_t[]){V1_CMD_TOGGLE_DOOR_PRESS, V1_CMD_TOGGLE_DOOR_RELEASE}, 2);
+}
+
+/* Past the 3 s limit a press is dropped, but its release is still sent. */
+static void test_v1_stale_release_is_still_sent(void) {
+    setup_v1_press_release();
+    fake_set_time_ms(s_base_ms + 5000);
+    run();
+    check_sent((const uint8_t[]){V1_CMD_TOGGLE_DOOR_RELEASE}, 1);
+}
+
 /* ---------------------------------------------------------------- main */
 
 typedef struct {
@@ -382,6 +426,9 @@ int main(void) {
         TEST(test_empty_read_does_not_resync),
         TEST(test_short_packet_event_is_ignored),
         TEST(test_oversized_packet_drops_leading_bytes),
+        TEST(test_v1_commands_survive_event_queue_reset),
+        TEST(test_v1_lost_tx_event_does_not_strand_release),
+        TEST(test_v1_stale_release_is_still_sent),
     };
 
     int failed_tests = 0;
