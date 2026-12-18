@@ -66,6 +66,8 @@ static esp_err_t schedule_event(gdo_event_type_t event, uint32_t time_us);
 static esp_err_t gdo_v1_toggle_cmd(gdo_v1_command_t cmd);
 static esp_err_t gdo_park_tx_pin(void);
 static void v1_stop_timer_cb(void *arg);
+static void v1_press_timer_cb(void *arg);
+static void v1_press_verify_cancel(void);
 static esp_err_t queue_event(gdo_event_t event);
 static void reset_event_queue(void);
 
@@ -111,6 +113,13 @@ static uint32_t g_v1_stop_pending_ms;
 // Security+ 1.0 stop: presses left to send while the door still reports opening.
 static uint8_t g_v1_stop_presses_left;
 static esp_timer_handle_t g_v1_stop_timer;
+// Security+ 1.0 press verify: the open/closed state a door press was sent from, checked again
+// once the press has had time to show in the door status. GDO_DOOR_STATE_MAX: nothing to check.
+static gdo_door_state_t g_v1_press_from = GDO_DOOR_STATE_MAX;
+static uint8_t g_v1_press_retries_left;
+static esp_timer_handle_t g_v1_press_timer;
+// Security+ 1.0: time of the opener's last reply to a door status query.
+static uint32_t g_v1_door_reply_ms;
 static TaskHandle_t gdo_main_task_handle;
 static TaskHandle_t gdo_sync_task_handle;
 static QueueHandle_t gdo_tx_queue;
@@ -148,6 +157,15 @@ static const uint32_t V1_STOP_PRESS_DELAY_MS = 400;
 // arrive about once a second, so this leaves room for one before the next check.
 static const uint32_t V1_STOP_VERIFY_MS = 2000;
 static const uint8_t V1_STOP_MAX_PRESSES = 3;
+// Security+ 1.0 press verify: the opener sometimes ignores a press (a collision with the wall
+// panel's polling, or another button it still sees as held). It reports opening/closing in its
+// next door status reply, about once a second, so a door still open/closed this long after
+// the press went out did not take it: press again. 3 s allows two lost replies.
+static const uint32_t V1_PRESS_VERIFY_MS = 3000;
+static const uint8_t V1_PRESS_MAX_RETRIES = 2;
+// Only press again on a door status newer than this. A stale status may hide a moving door,
+// and a second press would stop or reverse it.
+static const uint32_t V1_PRESS_STATUS_FRESH_MS = 2000;
 // Security+ 1.0 door/light press: time from press to release. Was the 50 ms TX interval;
 // esphome-ratgdo holds 500 ms. Kept under the 500 ms spacing of the toggle-only reverse
 // sequence (toggle_with_reverse) so a release never lands on the next press.
@@ -462,6 +480,12 @@ esp_err_t gdo_deinit(void) {
     g_v1_stop_pending_ms = 0;
     g_v1_stop_presses_left = 0;
 
+    v1_press_verify_cancel();
+    if (g_v1_press_timer) {
+        esp_timer_delete(g_v1_press_timer);
+        g_v1_press_timer = NULL;
+    }
+
     if (obst_verify_timer) {
         esp_timer_stop(obst_verify_timer);
         esp_timer_delete(obst_verify_timer);
@@ -581,6 +605,7 @@ esp_err_t gdo_sync(void) {
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
 esp_err_t gdo_door_open(void) {
+    v1_press_verify_cancel();
     g_status.door_target = 0;
 
     if (g_status.door == GDO_DOOR_STATE_OPENING || g_status.door == GDO_DOOR_STATE_OPEN) {
@@ -605,6 +630,7 @@ esp_err_t gdo_door_open(void) {
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
 esp_err_t gdo_door_close(void) {
+    v1_press_verify_cancel();
     g_status.door_target = 10000;
 
     if (g_status.door == GDO_DOOR_STATE_CLOSING || g_status.door == GDO_DOOR_STATE_CLOSED) {
@@ -629,6 +655,7 @@ esp_err_t gdo_door_close(void) {
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
 esp_err_t gdo_door_stop(void) {
+    v1_press_verify_cancel();
     if (g_status.door == GDO_DOOR_STATE_OPENING || g_status.door == GDO_DOOR_STATE_CLOSING) {
         esp_err_t err = send_door_action(GDO_DOOR_ACTION_STOP);
         // Security+ 1.0 has no stop command, only the wall-button press, and the opener
@@ -1345,6 +1372,71 @@ static void v1_stop_timer_cb(void *arg) {
 }
 
 /**
+ * @brief Drops a pending Security+ 1.0 press verify: the door moved, or a new command replaced it.
+*/
+static void v1_press_verify_cancel(void) {
+    g_v1_press_from = GDO_DOOR_STATE_MAX;
+    if (g_v1_press_timer) {
+        esp_timer_stop(g_v1_press_timer); // not running is fine
+    }
+}
+
+/**
+ * @brief Starts the Security+ 1.0 press verify timer. Called as the press goes out, not when it
+ * is queued: a press can wait seconds for the line, and a check timed from queueing would then
+ * press again on top of it.
+*/
+static void v1_press_verify_arm(void) {
+    esp_err_t err = ESP_OK;
+    if (!g_v1_press_timer) {
+        esp_timer_create_args_t timer_args = {
+            .callback = v1_press_timer_cb,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "v1_press_timer"
+        };
+        err = esp_timer_create(&timer_args, &g_v1_press_timer);
+    }
+    if (err == ESP_OK) {
+        esp_timer_stop(g_v1_press_timer); // not running is fine
+        err = esp_timer_start_once(g_v1_press_timer, V1_PRESS_VERIFY_MS * 1000);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to schedule the door press verification: %s", esp_err_to_name(err));
+        g_v1_press_from = GDO_DOOR_STATE_MAX;
+    }
+}
+
+/**
+ * @brief Security+ 1.0 press verify: V1_PRESS_VERIFY_MS after a press from open or closed went
+ * out, presses again if a fresh door status still shows that state, up to V1_PRESS_MAX_RETRIES
+ * times. update_door_state() cancels it on any door state change.
+*/
+static void v1_press_timer_cb(void *arg) {
+    uint32_t status_age_ms = (uint32_t)(esp_timer_get_time() / 1000) - g_v1_door_reply_ms;
+
+    if (g_v1_press_from == GDO_DOOR_STATE_MAX || g_status.door != g_v1_press_from) {
+        // Cancelled or moved as this fired.
+    } else if (status_age_ms > V1_PRESS_STATUS_FRESH_MS) {
+        ESP_LOGW(TAG, "Door press not verified: no door status for %" PRIu32 "ms, not pressing again", status_age_ms);
+    } else if (g_v1_press_retries_left == 0) {
+        ESP_LOGW(TAG, "Door still %s after %u presses, giving up",
+                 gdo_door_state_to_string(g_status.door), V1_PRESS_MAX_RETRIES + 1);
+    } else {
+        --g_v1_press_retries_left;
+        ESP_LOGW(TAG, "Door still %s %" PRIu32 "ms after a press, pressing again (%u left)",
+                 gdo_door_state_to_string(g_status.door), V1_PRESS_VERIFY_MS, g_v1_press_retries_left);
+        // Not send_door_action(): that would start the retry count again.
+        if (gdo_v1_toggle_cmd(V1_CMD_TOGGLE_DOOR_PRESS) == ESP_OK) {
+            return; // the main task arms the next check as this press goes out
+        }
+        ESP_LOGE(TAG, "Failed to queue the repeat door press");
+    }
+
+    g_v1_press_from = GDO_DOOR_STATE_MAX;
+}
+
+/**
  * @brief This timer is started when a command is scheduled to be sent at a specific time.
  * When the timer expires it will send the command to the GDO.
 */
@@ -1759,6 +1851,7 @@ static void decode_v1_packet(uint8_t *packet) {
     if (cmd == V1_CMD_QUERY_DOOR_STATUS) {
         gdo_door_state_t door_state = GDO_DOOR_STATE_UNKNOWN;
         uint8_t val = resp & 0x7;
+        g_v1_door_reply_ms = (uint32_t)(esp_timer_get_time() / 1000);
 
         if (val == 0x2) {
             door_state = GDO_DOOR_STATE_OPEN;
@@ -2254,6 +2347,10 @@ static void gdo_main_task(void* arg) {
                         g_v1_release_ms = last_tx_time;
                     } else if (v1_is_toggle(tx_message.cmd)) {
                         g_v1_release_resends = 0;
+                        if ((uint32_t)tx_message.cmd == V1_CMD_TOGGLE_DOOR_PRESS &&
+                            g_v1_press_from != GDO_DOOR_STATE_MAX) {
+                            v1_press_verify_arm();
+                        }
                     }
                 }
 
@@ -2340,6 +2437,8 @@ static void update_door_state(const gdo_door_state_t door_state) {
     }
 
     ESP_LOGD(TAG, "Door state: %s", gdo_door_state_to_string(door_state));
+
+    v1_press_verify_cancel();
 
     if (g_v1_stop_pending_ms) {
         // The reversal can pass through STOPPED on its way to OPENING, so keep waiting then.
@@ -2495,6 +2594,14 @@ inline static esp_err_t get_openings() {
 inline static esp_err_t send_door_action(gdo_door_action_t action) {
     esp_err_t err = ESP_OK;
     if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
+        // Set before queueing: the main task reads it when the press goes out.
+        // shortcut: only presses from open or closed are verified; a press from stopped is not
+        // (toggle_with_reverse sends three there). Add it if a stopped door ignores presses.
+        v1_press_verify_cancel();
+        if (g_status.door == GDO_DOOR_STATE_OPEN || g_status.door == GDO_DOOR_STATE_CLOSED) {
+            g_v1_press_retries_left = V1_PRESS_MAX_RETRIES;
+            g_v1_press_from = g_status.door;
+        }
         return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_DOOR_PRESS);
     } else {
         err = queue_command(GDO_CMD_DOOR_ACTION, action, 1, 1);

@@ -446,6 +446,104 @@ static void test_v1_release_resent_after_parity_error(void) {
     CHECK_EQ(fake_uart_tx_len, 6);
 }
 
+/* ---------------------------------------------------------------- Sec+ 1.0 door press verify */
+
+static uint8_t s_v1_door_reply;   // the opener's reply to the panel's door query; 0 = none arrives
+static int s_v1_door_replies;
+static uint8_t s_v1_door_reply_then; // a second reply half a second after the first; 0 = none
+
+/* Fires timers; a second after each press/release pair is on the wire, the panel's next door
+ * query and the opener's reply arrive. */
+static bool idle_v1_door_status_after_press(void) {
+    if (s_v1_door_reply && s_v1_door_replies < fake_uart_tx_len / 2) {
+        s_v1_door_replies++;
+        fake_set_time_ms(esp_timer_get_time() / 1000 + 1000);
+        fake_uart_rx((const uint8_t[]){V1_CMD_QUERY_DOOR_STATUS, s_v1_door_reply}, 2);
+        post_uart_event(UART_DATA, 2);
+        return true;
+    }
+    if (s_v1_door_reply_then && s_v1_door_replies) {
+        fake_set_time_ms(esp_timer_get_time() / 1000 + 500);
+        fake_uart_rx((const uint8_t[]){V1_CMD_QUERY_DOOR_STATUS, s_v1_door_reply_then}, 2);
+        post_uart_event(UART_DATA, 2);
+        s_v1_door_reply_then = 0;
+        return true;
+    }
+    return fake_fire_next_timer();
+}
+
+/* A synced V1 smart-panel bus with the door at rest and the opener answering door queries. */
+static void setup_v1_door(gdo_door_state_t door, uint8_t door_reply) {
+    setup(true);
+    fake_on_idle = idle_v1_door_status_after_press;
+    g_status.protocol = GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL;
+    g_status.toggle_only = false;
+    g_status.door = door;
+    g_v1_release_cmd = 0;
+    s_v1_door_reply = door_reply;
+    s_v1_door_replies = 0;
+    s_v1_door_reply_then = 0;
+}
+
+#define V1_PRESS V1_CMD_TOGGLE_DOOR_PRESS, V1_CMD_TOGGLE_DOOR_RELEASE
+
+/* The opener ignored the press (door still reports closed): press again, twice at most. */
+static void test_v1_ignored_door_press_is_pressed_again(void) {
+    setup_v1_door(GDO_DOOR_STATE_CLOSED, 0x05);
+    uint32_t start_ms = esp_timer_get_time() / 1000;
+    CHECK_EQ(gdo_door_open(), ESP_OK);
+    run();
+    check_sent((const uint8_t[]){V1_PRESS, V1_PRESS, V1_PRESS}, 6);
+    CHECK_EQ(g_status.door, GDO_DOOR_STATE_CLOSED);
+    // Each press gets a few seconds to show in the door status before the next one.
+    CHECK(esp_timer_get_time() / 1000 - start_ms >= 6000);
+}
+
+/* The door reports opening after the press: no second press, which would stop it. */
+static void test_v1_door_press_not_repeated_once_door_moves(void) {
+    setup_v1_door(GDO_DOOR_STATE_CLOSED, 0x01);
+    CHECK_EQ(gdo_door_open(), ESP_OK);
+    run();
+    check_sent((const uint8_t[]){V1_PRESS}, 2);
+    CHECK_EQ(g_status.door, GDO_DOOR_STATE_OPENING);
+}
+
+/* The door started closing and came straight back open (the beam reversed it) before the
+ * check: the press worked, so it is not pressed again into the obstruction. */
+static void test_v1_door_press_not_repeated_after_reversal(void) {
+    setup_v1_door(GDO_DOOR_STATE_OPEN, 0x04);
+    s_v1_door_reply_then = 0x02;
+    CHECK_EQ(gdo_door_close(), ESP_OK);
+    run();
+    check_sent((const uint8_t[]){V1_PRESS}, 2);
+    CHECK_EQ(g_status.door, GDO_DOOR_STATE_OPEN);
+}
+
+/* No door status since the press: the door may be moving unseen, so never press blind. */
+static void test_v1_door_press_not_repeated_without_fresh_status(void) {
+    setup_v1_door(GDO_DOOR_STATE_OPEN, 0);
+    CHECK_EQ(gdo_door_close(), ESP_OK);
+    run();
+    check_sent((const uint8_t[]){V1_PRESS}, 2);
+}
+
+/* A press on a moving door is a stop or a reversal; only presses from open or closed are verified. */
+static void test_v1_press_on_moving_door_not_repeated(void) {
+    setup_v1_door(GDO_DOOR_STATE_OPENING, 0x01);
+    CHECK_EQ(gdo_door_stop(), ESP_OK);
+    run();
+    check_sent((const uint8_t[]){V1_PRESS}, 2);
+}
+
+/* Open, then close while the door still reports closed: the close wins, so no retry opens it. */
+static void test_v1_new_door_command_cancels_retry(void) {
+    setup_v1_door(GDO_DOOR_STATE_CLOSED, 0x05);
+    CHECK_EQ(gdo_door_open(), ESP_OK);
+    CHECK_EQ(gdo_door_close(), ESP_OK);
+    run();
+    check_sent((const uint8_t[]){V1_PRESS}, 2);
+}
+
 /* The raw V1 trace dumps 3 back-to-back windows after boot, then goes idle until an event. */
 static void test_v1_trace_windows(void) {
     g_v1_trace_countdown = V1_TRACE_LEN;
@@ -543,6 +641,12 @@ int main(void) {
         TEST(test_v1_stale_release_is_still_sent),
         TEST(test_v1_tx_waits_for_rx_quiet),
         TEST(test_v1_release_resent_after_parity_error),
+        TEST(test_v1_ignored_door_press_is_pressed_again),
+        TEST(test_v1_door_press_not_repeated_once_door_moves),
+        TEST(test_v1_door_press_not_repeated_after_reversal),
+        TEST(test_v1_door_press_not_repeated_without_fresh_status),
+        TEST(test_v1_press_on_moving_door_not_repeated),
+        TEST(test_v1_new_door_command_cancels_retry),
         TEST(test_v1_trace_windows),
         TEST(test_v1_wall_press_keeps_replies_aligned),
         TEST(test_v1_stray_bytes_and_lost_reply),
